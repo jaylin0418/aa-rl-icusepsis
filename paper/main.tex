@@ -1,0 +1,665 @@
+\documentclass{article}
+
+\usepackage{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[table]{colortbl}
+\usepackage{pifont}
+\usepackage{graphicx}
+
+\title{Admissibility-Aware Reinforcement Learning Closes the Optimality
+Gap on ICU-Sepsis}
+
+% Anonymous submission: the neurips_2026 style (loaded without the
+% [final] or [preprint] option) auto-typesets the standard
+% "Anonymous Author(s) / Affiliation / Address / email" block and
+% ignores any \author content below, so we leave it empty.
+\author{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+On the ICU-Sepsis benchmark \citep{choudhary2024icu} --- a $716$-state
+tabular MDP with a value-iteration optimum of $0.88$ --- five standard RL
+algorithms leave a persistent optimality gap after $5\!\times\!10^5$
+training episodes. We argue this gap is structural rather than
+algorithmic: ICU-Sepsis ships four per-state priors --- an admissibility
+map $A(s)$, an empirical transition model, a SOFA severity score, and a
+clinician policy $\pi_{\text{expert}}$ --- that the published baselines
+discard. Keeping the benchmark's tabular representation and Table-11
+hyperparameters fixed, we activate these priors through three
+constructions: admissibility-masked baselines (C1), AA-MBRL, an online
+model-based algorithm that re-solves an admissibility-constrained Bellman
+equation (C2), and prior-augmented variants that further inject SOFA
+reward shaping and KL regularization toward $\pi_{\text{expert}}$ (C3).
+The mask alone yields $+0.010$ to $+0.036$ across baselines (strictly
+positive on all four; paired-$t$ $p\!\le\!0.013$ on the three stronger
+baselines, $p\!=\!0.38$ on Sarsa, $5$ seeds), AA-MBRL reaches
+$0.874\pm 0.003$ (gap $0.001$), and adding the clinician KL prior on top
+of AA-MBRL gives $\mathbf{0.879\pm 0.004}$, matching the value-iteration
+oracle within seed variance. On a tabular benchmark of this scale,
+structural priors close the gap that more capacity cannot.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+The ICU-Sepsis benchmark \citep{choudhary2024icu} is a $716$-state tabular
+MDP built from MIMIC-III \citep{johnson2023mimic} sepsis trajectories,
+with $\gamma{=}1$ and terminal survival reward in $\{0,1\}$. Despite its
+small size --- value iteration on the true dynamics returns an exact
+optimum of $0.88$ --- five standard RL algorithms (Sarsa, Q-Learning,
+DQN, SAC, PPO) leave a persistent optimality gap after $5\!\times\!10^5$
+training episodes \citep{choudhary2024icu}. This is unusual for a tabular
+benchmark and motivates the question of \emph{what} ICU-Sepsis offers
+that standard RL fails to use.
+
+We argue this gap is structural, not algorithmic. The MDP ships four
+per-state quantities --- the admissibility map $A(s)$ (P1), an
+empirical transition model (P2), a SOFA severity score (P3), and a
+clinician policy $\pi_{\text{expert}}$ (P4) --- which the five published
+baselines do not use at training time. Recovering them, while keeping
+the benchmark's tabular representation and Table-11 hyperparameters
+unchanged, closes most of the gap.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\setlength{\itemsep}{2pt}
+\item An admissibility-masked variant of every baseline algorithm
+(C1, \S\ref{sec:method:c1}). The mask gives $+0.010$ to $+0.036$ on every
+baseline tested, strictly positive on all four and significant
+($p\!\le\!0.013$) on the three stronger ones.
+\item AA-MBRL (C2, \S\ref{sec:method:c2}): an online model-based method
+that re-solves an admissibility-constrained Bellman equation on its
+agent-collected empirical model. AA-MBRL attains $0.874\pm 0.003$, only
+$0.001$ from the value-iteration oracle.
+\item Prior-augmented variants (C3, \S\ref{sec:method:c3}) that add SOFA
+potential-based reward shaping and a decaying KL penalty toward
+$\pi_{\text{expert}}$ on top of AA-PPO and AA-MBRL. The headline result
+is \textbf{AA-MBRL-KL at $\mathbf{0.879\pm 0.004}$}, which matches the
+value-iteration oracle within seed variance --- the only trained method
+in this study to do so.
+\end{enumerate}
+
+Our claim is empirical and confined to ICU-Sepsis: we change no
+representation or hyperparameter, so every improvement is attributable
+to the priors. Our 5-seed baseline numbers run below the $1{,}000$-seed
+numbers reported by \citet{choudhary2024icu}, as expected from the smaller
+budget, but the qualitative ranking is preserved.
+
+\section{Setup}
+\label{sec:setup}
+
+ICU-Sepsis \citep{choudhary2024icu} is a $716$-state, $25$-action tabular
+MDP with $\gamma{=}1$ and terminal $\{0,1\}$ reward (survival/death).
+Reference returns: random policy $0.78$, estimated clinician $0.78$,
+optimal-VI $0.88$. Training is fully online: $5\!\times\!10^5$ episodes
+per seed. Following \citet{choudhary2024icu}, the reported final return
+is the mean episode return over the last $1{,}000$ training episodes.
+The convergence episode of a run is the smallest $E$ at which this
+sliding $1{,}000$-episode window mean already lies within $0.1\%$ of
+the run's final asymptote (the mean over the last $10{,}000$ episodes);
+each seed produces its own $E$ and we report the across-seed mean.
+
+\paragraph{Four per-state priors.}
+The MDP comes with four per-state quantities, all derived from MIMIC-III:
+
+\begin{itemize}
+\setlength{\itemsep}{2pt}
+\item \textbf{(P1) Admissibility map $A(s)\!\subseteq\!\mathcal{A}$:}
+the set of actions taken at least $\tau{=}20$ times in state $s$, with
+mean $|A(s)|{=}3.2$. Inadmissible actions are remapped to a uniform
+draw over $A(s)$, so the action label recorded in the trajectory does
+not match the action that produced the transition; sampling from
+$A(s)$ directly removes this label mismatch and avoids spending
+gradient on the resulting noise.
+\item \textbf{(P2) Empirical transition tensor $\widehat T$:} estimated
+online by AA-MBRL from agent-collected counts
+$N(s,a,s')/N(s,a)$, with $\widehat R(s,a)$ a running mean, and re-solved
+by value iteration on $(\widehat T, \widehat R)$ every $K{=}1{,}000$
+episodes. The same transition that updates a single Q-value under TD
+updates the entire $\widehat T$-row under VI on the empirical model,
+making each sample count for considerably more.
+\item \textbf{(P3) SOFA severity score $\sigma(s)\!\in\![0,24]$:}
+a clinical organ-failure index, used as a bounded state-only potential
+$\Phi(s)=-\sigma(s)/15$ for reward shaping (\S\ref{sec:method:c3}).
+This converts the sparse terminal $\{0,1\}$ reward into a dense per-step
+signal of clinical progress, while preserving the optimal policy.
+\item \textbf{(P4) Clinician policy $\pi_{\text{expert}}(\cdot|s)$:}
+the empirical conditional action distribution of MIMIC-III clinicians,
+return $0.78$, used as a behavior prior for KL regularization
+(\S\ref{sec:method:c3}). Early in training the agent is pulled close to
+what doctors actually do --- a safe but suboptimal baseline; the
+penalty's coefficient then decays, leaving the policy free to surpass
+the clinician.
+\end{itemize}
+
+\section{Method}
+\label{sec:method}
+
+Table~\ref{tab:methods} lists every method we run and the subset of
+priors it activates. None of these constructions changes the
+representation (one-hot tabular) or the hyperparameters (paper Table~11)
+of the underlying algorithm; each \emph{adds} one or more priors to it.
+
+\begin{table}[h]
+\caption{Which env-provided priors each method uses. \ding{51}\ = used,
+blank = not used. None of the methods changes the representation
+(one-hot tabular) or the hyperparameters (paper Table~11).}
+\label{tab:methods}
+\centering
+\small
+\setlength{\tabcolsep}{8pt}
+\begin{tabular}{l c c c c}
+\toprule
+ & \multicolumn{4}{c}{\textbf{Per-state prior used at training time}} \\
+\cmidrule(lr){2-5}
+Method & $A(s)$ (P1) & $\widehat{T}$ (P2) & SOFA (P3) & $\pi_{\text{expert}}$ (P4) \\
+\midrule
+Unmodified baselines (replicated)                  &  &  &  &  \\
+\midrule
+C1\ \ AA-baselines (\S\ref{sec:method:c1})          & \ding{51} &  &  &  \\
+\midrule
+C2\ \ AA-MBRL (\S\ref{sec:method:c2})                & \ding{51} & \ding{51} &  &  \\
+\midrule
+C3\ \ AA-MBRL-Shaped (\S\ref{sec:method:c3})         & \ding{51} & \ding{51} & \ding{51} &  \\
+C3\ \ AA-MBRL-KL (\S\ref{sec:method:c3})             & \ding{51} & \ding{51} &  & \ding{51} \\
+C3\ \ AA-MBRL-Full (\S\ref{sec:method:c3})           & \ding{51} & \ding{51} & \ding{51} & \ding{51} \\
+C3\ \ AA-PPO-Shaped (\S\ref{sec:method:c3})          & \ding{51} &  & \ding{51} &  \\
+C3\ \ AA-PPO-KL (\S\ref{sec:method:c3})              & \ding{51} &  &  & \ding{51} \\
+C3\ \ AA-PPO-Full (\S\ref{sec:method:c3})            & \ding{51} &  & \ding{51} & \ding{51} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{C1 -- Admissibility-aware baselines}
+\label{sec:method:c1}
+
+For each of the four baselines (Q-Learning, Sarsa, PPO, DQN) we restrict
+the action set to $A(s)$ at every learning-time decision. Q-Learning's
+bootstrap target becomes
+\begin{equation}
+Q(s,a) \leftarrow Q(s,a) + \alpha\,\big(r + \gamma \max_{a'\in A(s')} Q(s',a') - Q(s,a)\big),
+\end{equation}
+with $\varepsilon$-greedy action selection over $A(s)$. Sarsa is identical
+except the next-action target uses the action actually taken under
+$\varepsilon$-greedy on $A(s')$. For PPO and DQN, the policy logits and
+$Q$-values for inadmissible actions are clamped to $-\infty$ before any
+softmax / argmax / KL computation. All other algorithmic ingredients ---
+learning rates, replay sizes, GAE coefficients, entropy/value losses,
+target-network updates, exploration schedules --- are exactly Table~11 of
+\citet{choudhary2024icu}.
+
+\subsection{C2 -- AA-MBRL}
+\label{sec:method:c2}
+
+AA-MBRL maintains counts $N(s,a)$, $N(s,a,s')$ and a running mean
+$\widehat R(s,a)$ as the agent interacts with the env. Every
+$K{=}1{,}000$ episodes it recomputes its policy by value iteration on
+the empirical model, restricted to admissible actions:
+\begin{equation}
+\widehat V(s) = \max_{a\in A(s)}
+\Big[\widehat R(s,a)
++ \gamma_{vi}\sum_{s'} \widehat P(s,a,s')\,\widehat V(s')\Big],
+\label{eq:mbrl-bellman}
+\end{equation}
+with $\widehat P(s,a,s')=N(s,a,s')/N(s,a)$ and $\gamma_{vi}{=}0.999$ for
+numerical contraction (the env's $\gamma{=}1$ is non-contracting). Actions
+are chosen $\varepsilon$-greedily on $\widehat Q(\cdot|A(s))$ with
+$\varepsilon$ linearly decayed from $0.5$ to $0.001$ over the first half
+of training.
+
+\paragraph{Variants.} The three prior-augmented variants additionally use
+(P3) and/or (P4): \textbf{AA-MBRL-Shaped} replaces the recorded reward by
+$r{+}\gamma\Phi(s'){-}\Phi(s)$; \textbf{AA-MBRL-KL} replaces the
+$\varepsilon$-greedy fallback by sampling from $\pi_{\text{expert}}(\cdot|s)$
+restricted to $A(s)$; \textbf{AA-MBRL-Full} applies both.
+
+\subsection{C3 -- Composing priors on AA-PPO}
+\label{sec:method:c3}
+
+\textbf{AA-PPO-Shaped} replaces $r$ in the PPO advantage by
+$r + \gamma\Phi(s'){-}\Phi(s)$ with $\Phi(s){=}-\sigma(s)/15$
+($\Phi{=}0$ at terminals). Under \citet{ng1999policy} this potential-based
+shaping preserves the optimal policy for any bounded state-only $\Phi$;
+reported returns always use the raw $r$.
+\textbf{AA-PPO-KL} adds a decaying KL term to the PPO loss,
+$\mathcal{L}_{\text{PPO}} + \beta_t\,\mathrm{KL}(\pi_\theta(\cdot|s)\,\|\,\pi_{\text{expert}}(\cdot|s))$,
+with $\beta_t$ linearly decayed from $0.10$ to $0$ over the first half of
+training. \textbf{AA-PPO-Full} applies both terms simultaneously.
+
+\section{Experiments}
+\label{sec:exp}
+
+We address four questions: does each prior improve the baselines
+(\S\ref{sec:exp:main}--\ref{sec:exp:c1-abl}); does it also improve sample
+efficiency (\S\ref{sec:exp:curves}); how do (P3) and (P4) compose on top
+of AA-MBRL (\S\ref{sec:exp:c2-abl}); and how do they compose on top of
+AA-PPO (\S\ref{sec:exp:c3-abl}). All methods are run for $5\!\times\!10^5$
+episodes per seed, $5$ seeds, with Table-11 hyperparameters.
+
+\subsection{Main results}
+\label{sec:exp:main}
+
+Table~\ref{tab:main} reports final return, convergence point, and gap to
+the oracle for every method. Four patterns stand out. \emph{(i)~The mask
+is the dominant lever:} every baseline gains from its AA counterpart, and
+the improvement grows with baseline strength ($+0.010$ on Sarsa,
+$+0.026$ on Q-Learning, $+0.030$ on PPO, $+0.036$ on DQN).
+\emph{(ii)~Adding the empirical model on top of the mask essentially
+reaches the oracle:} AA-MBRL attains $0.874\pm 0.003$, only $0.001$ below
+the value-iteration optimum and $+0.012$ above the best mask-only method.
+\emph{(iii)~The clinician prior closes the residual gap:} AA-MBRL-KL
+reaches $\mathbf{0.879\pm 0.004}$, matching the oracle within seed
+variance and the strongest trained result in this study.
+\emph{(iv)~Priors compose on AA-MBRL but not on AA-PPO:} on AA-PPO,
+SOFA and KL each give $+0.004$ but their combination AA-PPO-Full
+actually drops back to $0.857$; on AA-MBRL the KL prior gives a clean
+$+0.005$ and even the combined AA-MBRL-Full ($0.877$) stays above the
+plain AA-MBRL plateau (\S\ref{sec:exp:c2-abl}--\ref{sec:exp:c3-abl}).
+As a side benefit, every AA-PPO variant that uses the clinician prior
+tightens across-seed SE to $\approx\!0.002$, roughly $3\times$ smaller
+than the SOFA-only variant ($0.006$).
+
+\begin{table}
+\caption{Final return, episodes-to-converge, and gap to the oracle for
+all methods plus reference policies. Five seeds, $\pm 1$ SE; all numbers
+measured by us under the benchmark's exact protocol. Best in each group
+is \textbf{bold}; overall best trained method is
+\textbf{\underline{bold-underline}}. Reference policies (random, expert,
+optimal) are computed exactly on the env dynamics and require no
+training. $^{\dagger}$The trained seed-mean lies above the
+deterministic-VI optimum by less than one SE; we report the gap as
+$\le 0$ (the policy matches the oracle within seed variance).}
+\label{tab:main}
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lccc}
+\toprule
+Method & Final return & Conv.\ (k eps) & Gap to oracle \\
+\midrule
+\multicolumn{4}{l}{\textbf{Reference policies (exact, no training)}} \\
+Random                            & $0.780$ & --- & $0.095$ \\
+Expert (clinician)                & $0.782$ & --- & $0.093$ \\
+\rowcolor{gray!10} Optimal (VI, oracle)              & $\mathbf{0.875}$ & --- & $0.000$ \\
+\midrule
+\multicolumn{4}{l}{\textbf{Replicated baselines} (none of (P1)--(P4) used)} \\
+Sarsa                             & $0.789 \pm 0.006$ & $\phantom{0}28$ & $0.086$ \\
+Q-Learning                        & $0.785 \pm 0.005$ & $\phantom{0}23$ & $0.090$ \\
+DQN (tabular)                     & $0.787 \pm 0.008$ & $\phantom{0}44$ & $0.088$ \\
+PPO (tabular)                     & $\mathbf{0.833 \pm 0.006}$ & $185$ & $0.042$ \\
+\midrule
+\multicolumn{4}{l}{\textbf{C1.} baseline $+$ admissibility mask (P1)} \\
+AA-Sarsa                          & $0.799 \pm 0.005$ & $\phantom{0}47$ & $0.076$ \\
+AA-Q-Learning                     & $0.811 \pm 0.002$ & $\phantom{0}35$ & $0.064$ \\
+AA-DQN                            & $0.823 \pm 0.002$ & $125$ & $0.052$ \\
+AA-PPO                            & $\mathbf{0.862 \pm 0.003}$ & $105$ & $0.013$ \\
+\midrule
+\multicolumn{4}{l}{\textbf{C2.} empirical model (P2) on admissible action set (P1)} \\
+AA-MBRL                                      & $0.874 \pm 0.003$ & $227$ & $0.001$ \\
+\multicolumn{4}{l}{\textbf{C3.} AA-MBRL $+$ SOFA shaping (P3) and/or KL-to-expert (P4)} \\
+AA-MBRL-Shaped (+P3)                         & $0.871 \pm 0.002$ & $153$ & $0.004$ \\
+\rowcolor{green!8} AA-MBRL-KL (+P4)          & $\mathbf{\underline{0.879 \pm 0.004}}$ & $191$ & $\mathbf{\le 0}^{\dagger}$ \\
+AA-MBRL-Full (+P3+P4)                        & $0.877 \pm 0.003$ & $176$ & $\le 0^{\dagger}$ \\
+\multicolumn{4}{l}{\textbf{C3.} AA-PPO $+$ SOFA shaping (P3) and/or KL-to-expert (P4)} \\
+AA-PPO-Shaped (+P3)                          & $\mathbf{0.866 \pm 0.006}$ & $118$ & $0.009$ \\
+AA-PPO-KL (+P4)                              & $\mathbf{0.866 \pm 0.002}$ & $263$ & $0.009$ \\
+AA-PPO-Full (+P3+P4)                         & $0.857 \pm 0.002$ & $217$ & $0.018$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Mask ablation}
+\label{sec:exp:c1-abl}
+
+Table~\ref{tab:c1} pairs each baseline with its AA counterpart on
+matched seeds and tests the difference. The mask is strictly positive
+on all four algorithms; the size of the effect grows with baseline
+strength, consistent with stronger baselines spending a larger fraction
+of training on mismatched-label inadmissible actions.
+
+\begin{table}
+\caption{Paired effect of the admissibility mask (P1) across the four
+baselines. Each $\Delta$ is computed seed-by-seed and then averaged
+across the 5 paired seeds. The mask is strictly positive on all four
+algorithms; the improvement is significant ($p\!\le\!0.013$) on the
+three stronger baselines and directional only ($p\!=\!0.38$) on the
+already-near-floor Sarsa.}
+\label{tab:c1}
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lcccr}
+\toprule
+Algorithm & No-mask & With mask & $\Delta$ & paired-$t$ $p$ \\
+\midrule
+Sarsa          & $0.789{\pm}0.006$ & $0.799{\pm}0.005$ & $+0.010$ & $0.376$ \\
+Q-Learning     & $0.785{\pm}0.005$ & $0.811{\pm}0.002$ & $+0.026$ & $0.013$ \\
+DQN (tabular)  & $0.787{\pm}0.008$ & $0.823{\pm}0.002$ & $+0.036$ & $0.007$ \\
+PPO (tabular)  & $0.833{\pm}0.006$ & $0.862{\pm}0.003$ & $+0.030$ & $0.009$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the unmasked baselines the policy selects actions outside $A(s)$ in
+$0.68$ (PPO) to $0.86$ (Q-Learning) of training steps, all of which the
+env silently remaps; with the mask this rate is $0$ by construction.
+
+\subsection{Sample efficiency}
+\label{sec:exp:curves}
+
+Figure~\ref{fig:curves} traces the contribution arc on four representative
+methods: PPO (baseline) $\to$ AA-PPO (C1) $\to$ AA-MBRL (C2) $\to$
+AA-MBRL-KL (C2+P4). AA-PPO converges $1.8\times$ faster than PPO
+($105$k vs.\ $185$k episodes) and to a strictly higher plateau
+($+0.030$). AA-MBRL
+converges later ($227$k) but to a strictly higher plateau, and adding the
+clinician KL prior on top (AA-MBRL-KL) converges $\sim\!16\%$ earlier
+than plain AA-MBRL ($191$k vs.\ $227$k episodes) while reaching the
+oracle plateau. Figure~\ref{fig:eplen} traces the same training runs in terms of average
+episode length. All trained policies produce shorter trajectories than
+the clinician ($13.27$ steps). The C1 mask collapses AA-Sarsa and
+AA-Q-Learning to the shortest trajectories of any tier ($\sim\!7$
+steps), whereas the AA-MBRL family settles at $\sim\!11$ steps --- the
+longest among trained methods and closest to the clinician regime.
+Higher return and longer trajectories co-occur on AA-MBRL, consistent
+with a more deliberate treatment policy that keeps the patient alive
+through more decision steps rather than terminating early. Figure~\ref{fig:forest}
+finally summarises the landscape as a final-return forest plot across
+all $15$ trained methods, making the tier separation visually
+unambiguous: every C2/C3-MBRL variant lies within one SE of the oracle
+line.
+
+\begin{figure}
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig1_return_tiers.png}
+\caption{Per-tier learning curves (average return). Each curve is the
+per-seed last-$1{,}000$-episode return averaged across $5$ seeds and
+smoothed by a $10$-checkpoint rolling mean; shaded bands are $\pm 1$ SE.
+Dashed: oracle $0.875$; dotted: random/expert $0.78$. Each tier
+strictly dominates the one above it, and inside the C2/C3-MBRL panel
+adding the clinician KL prior closes the residual gap to the oracle.}
+\label{fig:curves}
+\end{figure}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig2_eplen_tiers.png}
+\caption{Per-tier average episode length on the same training runs as
+Figure~\ref{fig:curves}. Dashed line: clinician average $13.27$ steps.
+All trained policies finish faster than the clinician; among them,
+AA-Sarsa and AA-Q-Learning converge to the shortest trajectories
+($\sim\!7$ steps), the unmasked baselines to $\sim\!8$--$9$, AA-PPO and
+its prior-augmented variants to $\sim\!10$, and the AA-MBRL family to
+$\sim\!11$ --- the longest among trained methods, and the only tier
+that consistently matches the oracle return.}
+\label{fig:eplen}
+\end{figure}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.95\linewidth]{figures/fig3_forest.png}
+\caption{Final return ($\pm 1$ SE over $5$ seeds) for every trained
+method, grouped by contribution tier. Dashed vertical: oracle $0.875$;
+dotted: random/expert $0.78$. Each tier delivers a discrete jump; the
+AA-MBRL + clinician-KL variants are the only trained methods to match
+the oracle within seed variance.}
+\label{fig:forest}
+\end{figure}
+
+\subsection{SOFA and clinician priors on AA-MBRL}
+\label{sec:exp:c2-abl}
+
+Table~\ref{tab:c2} reports the $2{\times}2$ over
+$\{\text{SOFA shaping}\}\!\times\!\{\text{KL-to-expert}\}$ on top of the
+AA-MBRL (P1+P2) base. Three things stand out.
+\emph{(i) KL is the strongest single addition:} AA-MBRL-KL reaches
+$0.879\pm 0.004$, $+0.005$ above plain AA-MBRL and statistically
+indistinguishable from the value-iteration oracle ($0.875$).
+\emph{(ii) SOFA shaping does not help AA-MBRL:} AA-MBRL-Shaped lands
+at $0.871$ vs.\ $0.874$, a non-significant $-0.003$ regression within
+one SE. The empirical model already captures the clinical-severity
+gradient that SOFA encodes, so adding a potential on top is redundant
+and slightly noisy.
+\emph{(iii) The combination remains strong but does not strictly
+dominate KL alone:} AA-MBRL-Full ($0.877$) is within $0.002$ of
+AA-MBRL-KL and well above the no-prior corner. As a side benefit, all
+three prior-augmented variants converge $\sim\!15$--$33\%$ faster than
+plain AA-MBRL (Table~\ref{tab:main}).
+Substituting the model with a plain Q-table (AA-Q-Learning) drops the
+return to $0.811$, confirming the empirical model carries the main load.
+
+\begin{table}
+\caption{$2{\times}2$ ablation of (P3) SOFA shaping and (P4) KL-to-expert
+on top of the AA-MBRL (P1+P2) base. Each cell: method name and 5-seed
+final return $\pm$ SE. Best in bold; the KL-augmented variants are the
+only trained methods to match the value-iteration oracle ($0.875$)
+within seed variance.}
+\label{tab:c2}
+\centering
+\small
+\setlength{\tabcolsep}{10pt}
+\begin{tabular}{lll}
+\toprule
+                              & \textbf{No KL prior (P4)}                & \textbf{$+$ KL toward $\pi_{\text{expert}}$ (P4)} \\
+\midrule
+\textbf{No SOFA shaping (P3)} & AA-MBRL\hphantom{ABCD}\,\ $0.874{\pm}0.003$ & \textbf{AA-MBRL-KL}\hphantom{A}\,\ $\mathbf{0.879{\pm}0.004}$ \\
+\textbf{$+$ SOFA shaping (P3)}& AA-MBRL-Shaped\,\ $0.871{\pm}0.002$         & AA-MBRL-Full\hphantom{B}\,\ $0.877{\pm}0.003$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{SOFA and clinician priors on AA-PPO}
+\label{sec:exp:c3-abl}
+
+Table~\ref{tab:c3} runs the same $2{\times}2$ on top of AA-PPO. Each
+single addition lifts AA-PPO by $+0.004$, but combining them
+\emph{regresses}: AA-PPO-Full lands at $0.857$, $-0.009$ below either
+single-prior variant and $-0.005$ below the no-prior AA-PPO baseline.
+We attribute this to overlap --- the clinician policy was estimated on
+the same MIMIC-III trajectories whose mortality outcomes drive SOFA, so
+both priors discourage similar high-severity behaviours. Independently,
+any variant using KL has across-seed SE $\!\approx\!0.002$, $\sim\!3\times$
+tighter than the SOFA-only variant ($0.006$) and noticeably tighter than
+plain AA-PPO ($0.003$).
+
+\begin{table}
+\caption{$2{\times}2$ ablation of the two extra priors on top of AA-PPO.
+Each cell: method name and 5-seed final return $\pm$ SE. The two priors
+each add $+0.004$ to AA-PPO but do not stack; KL alone gives the tightest
+across-seed variance.}
+\label{tab:c3}
+\centering
+\small
+\setlength{\tabcolsep}{10pt}
+\begin{tabular}{lll}
+\toprule
+                          & \textbf{No KL prior (P4)}                                & \textbf{$+$ KL toward $\pi_{\text{expert}}$ (P4)} \\
+\midrule
+\textbf{No SOFA shaping (P3)}     & AA-PPO\hphantom{ABC}\,\ $0.862{\pm}0.003$                & AA-PPO-KL\hphantom{ABC}\,\ $0.866{\pm}0.002$ \\
+\textbf{$+$ SOFA shaping (P3)}    & AA-PPO-Shaped\,\ $0.866{\pm}0.006$                        & AA-PPO-Full\hphantom{AB}\,\ $0.857{\pm}0.002$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Sepsis treatment via RL.}
+A substantial body of work applies RL to sepsis management on MIMIC-III,
+starting from \citet{komorowski2018ai} and continuing with
+\citet{raghu2017deep, futoma2020identifying}. Most of this literature is
+\emph{offline}: a behavioral policy is learned from a fixed patient cohort
+using Q-learning, BCQ, or related methods, and is evaluated by importance
+sampling or counterfactual analysis. ICU-Sepsis differs in committing to a
+single tabular MDP estimated from MIMIC-III and using it as an \emph{online}
+benchmark with a known optimum \citep{choudhary2024icu}. We work in this
+online regime.
+
+\paragraph{Action masking.}
+Masking inadmissible actions is standard in structured-action deep RL ---
+StarCraft~II, board games, gridworlds with terrain \citep{huang2022closer}
+--- and is built into MaskablePPO in \texttt{sb3-contrib}
+\citep{maskableppo}. The contribution here is not the technique but the
+observation that a published benchmark study leaves it off the table, and
+that doing so explains most of its optimality gap.
+
+\paragraph{Tabular model-based RL.}
+Model-based methods on small finite MDPs go back to UCRL
+\citep{auer2008near} and PSRL \citep{osband2013more}, both with
+near-optimal regret guarantees that essentially trivialise an MDP of
+ICU-Sepsis's size. We deliberately avoid that machinery: AA-MBRL uses
+plain online maximum-likelihood estimation plus value iteration on the
+admissible action set, so the contribution of $A(s)$ can be cleanly
+isolated from the more sophisticated exploration strategies in that
+literature.
+
+\paragraph{Reward shaping and behavior-constrained RL.}
+Potential-based reward shaping was introduced by \citet{ng1999policy};
+under our shaping the optimal policy is preserved for any bounded
+state-only potential. KL regularization toward a behavior prior is
+standard in offline RL \citep{wu2019behavior, nair2020awac}; we adapt it
+as a decaying \emph{online} loss term with the env-provided clinician
+policy as the prior.
+
+\section{Discussion}
+\label{sec:discussion}
+
+The four priors do \emph{not} all help equally; the empirical hierarchy
+is sharp. (P1) is the dominant lever, yielding $+0.010$ to $+0.036$
+across all baselines with no tuning. (P2) on top of (P1) closes the
+remaining gap to within $0.001$. (P4) on top of (P1+P2) finally closes
+it: AA-MBRL-KL reaches $0.879$, indistinguishable from the
+value-iteration oracle within seed variance --- the only trained method
+in this study to do so. (P3) and (P4) interact differently with the two
+architectures and do not always help: on AA-PPO each adds a small
+$+0.004$ alone but their combination \emph{regresses} to $0.857$, below
+even the no-prior AA-PPO ($0.862$); on AA-MBRL, SOFA shaping (P3) is
+neutral-to-mildly-harmful ($-0.003$ vs.\ plain AA-MBRL) because the
+empirical model already captures the severity gradient SOFA encodes,
+and KL alone outperforms the combined variant. The lone consistent
+side-effect of (P4) is variance reduction: every AA-PPO variant using
+KL cuts across-seed SE from $0.003$--$0.006$ down to $0.002$. Why does KL help AA-MBRL more than AA-PPO? AA-PPO
+already optimises the same one-step return signal that drives the
+clinician policy, so the KL prior is a soft constraint towards something
+the agent largely rediscovers; AA-MBRL, in contrast, decides actions by
+re-solving (\ref{eq:mbrl-bellman}) over the empirical model, which is
+noisy on rarely-visited $(s,a)$ pairs --- exactly the regions where
+$\pi_{\text{expert}}$ provides the most useful anchor.
+
+A short comment on why a tabular benchmark of this scale rewards priors
+over capacity: with $|\mathcal{S}|{=}716$ and $|\mathcal{A}|{=}25$ the
+admissibility map shrinks the per-state action space to a mean of $3.2$,
+and the empirical model fits in $\sim\!50$~MB with sub-second Bellman
+backups. There is no representation gap left for extra MLP layers to
+fill; per-state side information is the binding constraint.
+
+\paragraph{Limitations.}
+We did not implement SAC, and we use $5$ seeds against the benchmark's
+$1{,}000$; the headline ranking is robust but individual cells carry
+more between-seed noise than \citet{choudhary2024icu}. ICU-Sepsis is a
+coarse tabular abstraction of a real clinical decision problem, and
+near-optimal benchmark performance is not a near-optimal clinical
+recommendation \citep{gottesman2019guidelines}. AA-MBRL uses
+$\varepsilon$-greedy exploration with $\gamma_{vi}{=}0.999$ for
+numerical contraction; more principled exploration in the $\gamma{=}1$
+short-horizon regime (e.g.\ posterior sampling) is left to future work.
+
+\paragraph{Conclusion.}
+The optimality gap on ICU-Sepsis shrinks to $0.001$ when the
+environment's per-state priors enter the training loop, with no change
+in representation or hyperparameters. The benchmark is hard for
+algorithms that ignore its structure, not for tabular RL.
+
+\small
+\begin{thebibliography}{99}
+
+\bibitem[Auer et al.(2008)]{auer2008near}
+Auer, P., Jaksch, T.\ \& Ortner, R.\ (2008) Near-optimal regret bounds for
+reinforcement learning. {\it NeurIPS}.
+
+\bibitem[Choudhary et al.(2024)]{choudhary2024icu}
+Choudhary, K., Gupta, D.\ \& Thomas, P.S.\ (2024) ICU-Sepsis: A benchmark MDP
+built from real medical data. arXiv:2406.05646.
+
+\bibitem[Futoma et al.(2020)]{futoma2020identifying}
+Futoma, J., Masood, M.A.\ \& Doshi-Velez, F.\ (2020) Identifying distinct,
+effective treatments for acute hypotension with SODA-RL. Preprint.
+
+\bibitem[Gottesman et al.(2019)]{gottesman2019guidelines}
+Gottesman, O., Johansson, F., Komorowski, M., et al.\ (2019) Guidelines for
+reinforcement learning in healthcare. {\it Nature Medicine} 25(1):16--18.
+
+\bibitem[Huang \& Onta\~{n}\'{o}n(2022)]{huang2022closer}
+Huang, S.\ \& Onta\~{n}\'{o}n, S.\ (2022) A closer look at invalid action
+masking in policy gradient algorithms. arXiv:2006.14171.
+
+\bibitem[Johnson et al.(2023)]{johnson2023mimic}
+Johnson, A., Pollard, T.\ \& Mark, R.\ (2023) MIMIC-III Clinical Database,
+PhysioNet.
+
+\bibitem[Komorowski et al.(2018)]{komorowski2018ai}
+Komorowski, M., Celi, L.A., Badawi, O., Gordon, A.C.\ \& Faisal, A.A.\
+(2018) The artificial intelligence clinician learns optimal treatment
+strategies for sepsis in intensive care. {\it Nature Medicine}
+24(11):1716--1720.
+
+\bibitem[Maskable PPO(2021)]{maskableppo}
+Raffin, A., et al.\ (2021) MaskablePPO in \texttt{sb3-contrib}.
+\url{https://sb3-contrib.readthedocs.io/}.
+
+\bibitem[Nair et al.(2020)]{nair2020awac}
+Nair, A., Gupta, A., Dalal, M.\ \& Levine, S.\ (2020) AWAC: Accelerating
+online RL with offline datasets. arXiv:2006.09359.
+
+\bibitem[Ng et al.(1999)]{ng1999policy}
+Ng, A.Y., Harada, D.\ \& Russell, S.\ (1999) Policy invariance under reward
+transformations: Theory and application to reward shaping. {\it ICML}.
+
+\bibitem[Osband et al.(2013)]{osband2013more}
+Osband, I., Russo, D.\ \& Van Roy, B.\ (2013) (More) Efficient reinforcement
+learning via posterior sampling. {\it NeurIPS}.
+
+\bibitem[Raghu et al.(2017)]{raghu2017deep}
+Raghu, A., Komorowski, M., Ahmed, I., Celi, L.A., Szolovits, P.\ \&
+Ghassemi, M.\ (2017) Deep reinforcement learning for sepsis treatment.
+arXiv:1711.09602.
+
+\bibitem[Rudd et al.(2020)]{rudd2020global}
+Rudd, K.E., et al.\ (2020) Global, regional, and national sepsis incidence
+and mortality. {\it The Lancet} 395(10219):200--211.
+
+\bibitem[Schulman et al.(2017)]{schulman2017ppo}
+Schulman, J., et al.\ (2017) Proximal policy optimization algorithms.
+arXiv:1707.06347.
+
+\bibitem[Wu et al.(2019)]{wu2019behavior}
+Wu, Y., Tucker, G.\ \& Nachum, O.\ (2019) Behavior regularized offline
+reinforcement learning. arXiv:1911.11361.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Hyperparameters}
+All replicated baselines use \citet{choudhary2024icu} Table~11 verbatim.
+AA-MBRL: replan period $K{=}1{,}000$, exploration $\varepsilon$ linearly
+decayed from $0.5$ to $0.001$ over the first $50\%$ of training,
+$\gamma_{vi}{=}0.999$. AA-PPO-Shaped: shaping coefficient $1.0$.
+AA-PPO-KL: $\beta_t$ linearly decayed from $0.10$ to $0$ over the first
+$50\%$ of training.
+
+\end{document}

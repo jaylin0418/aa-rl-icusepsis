@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Training side effects
+logs/
+*.log
+nohup.out
+
+# Saved policy artifacts (large; regenerate via run_all.sh)
+policy_*.npy
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.synctex.gz
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/main.pdf
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
