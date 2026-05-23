@@ -6,9 +6,7 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Training side effects
-logs/
-*.log
+# Training side effects (logs/ is tracked for reproducibility paper trail)
 nohup.out
 
 # (policy_*.npy are tracked under data/raw/ for SOFA-stratified analysis)
