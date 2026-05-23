@@ -11,8 +11,7 @@ logs/
 *.log
 nohup.out
 
-# Saved policy artifacts (large; regenerate via run_all.sh)
-policy_*.npy
+# (policy_*.npy are tracked under data/raw/ for SOFA-stratified analysis)
 
 # LaTeX build artifacts
 paper/*.aux
